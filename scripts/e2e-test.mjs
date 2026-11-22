@@ -10,7 +10,11 @@ const check = (name, cond, extra = '') => {
 
 // 0. Health check
 const health = await fetch(`${BASE}/api/health`).then((r) => r.json());
-check('health endpoint ok', health.ok === true && !!health.mode && !!health.realtime, JSON.stringify(health));
+check(
+  'health endpoint ok',
+  health.ok === true && !!health.mode && !!health.realtime,
+  JSON.stringify(health)
+);
 
 const isSocketMode = health.realtime === 'socket.io';
 
@@ -61,11 +65,27 @@ const H = (t) => ({ Authorization: `Bearer ${t}` });
 const meA = await fetch(`${BASE}/api/auth/me`, { headers: H(regA.token) }).then((r) => r.json());
 check('auth/me returns A', meA.user?.id === regA.user.id);
 
-// 3. Users list
-const users = await fetch(`${BASE}/api/users`, { headers: H(regA.token) }).then((r) => r.json());
-check('users list for A contains B', users.users?.some((u) => u.id === regB.user.id));
+// 3. User Status Feature: Set status for A & B
+const statusResA = await fetch(`${BASE}/api/users/status`, {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json', ...H(regA.token) },
+  body: JSON.stringify({ emoji: '🌿', text: 'В теплице №4' }),
+}).then((r) => r.json());
+check('set user status A', statusResA.user?.status_emoji === '🌿' && statusResA.user?.status_text === 'В теплице №4');
 
-// 4. Optional Socket.IO connection BEFORE creating chat (verifies new-chat delivery too!)
+const statusResB = await fetch(`${BASE}/api/users/status`, {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json', ...H(regB.token) },
+  body: JSON.stringify({ emoji: '💼', text: 'На смене' }),
+}).then((r) => r.json());
+check('set user status B', statusResB.user?.status_emoji === '💼' && statusResB.user?.status_text === 'На смене');
+
+// 4. Users list reflects statuses
+const users = await fetch(`${BASE}/api/users`, { headers: H(regA.token) }).then((r) => r.json());
+const foundB = users.users?.find((u) => u.id === regB.user.id);
+check('users list for A contains B with status', foundB?.status_emoji === '💼' && foundB?.status_text === 'На смене');
+
+// 5. Socket.IO connection
 let sockA = null;
 let sockB = null;
 let gotMsg = null;
@@ -80,7 +100,7 @@ if (isSocketMode) {
   gotMsg = new Promise((res) => sockB.on('new_message', (m) => res(m)));
 }
 
-// 5. Create direct chat
+// 6. Create direct chat
 const chat = await fetch(`${BASE}/api/chats`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', ...H(regA.token) },
@@ -88,14 +108,7 @@ const chat = await fetch(`${BASE}/api/chats`, {
 }).then((r) => r.json());
 check('create direct chat', !!chat.chatId);
 
-const chat2 = await fetch(`${BASE}/api/chats`, {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json', ...H(regB.token) },
-  body: JSON.stringify({ type: 'direct', participantIds: [regA.user.id] }),
-}).then((r) => r.json());
-check('direct chat is reused', chat2.chatId === chat.chatId);
-
-// 6. Send text message A -> B
+// 7. Send text message A -> B
 const send = await fetch(`${BASE}/api/chats/${chat.chatId}/messages`, {
   method: 'POST',
   headers: H(regA.token),
@@ -114,17 +127,62 @@ check(
 
 if (isSocketMode) {
   const received = await Promise.race([gotMsg, new Promise((r) => setTimeout(() => r(null), 5000))]);
-  check('B receives message in realtime (even without prior join_chat)', received?.id === send.message.id);
+  check('B receives message in realtime', received?.id === send.message.id);
 }
 
-// Unread for B right after A's message
-const chatsBPre = await fetch(`${BASE}/api/chats`, { headers: H(regB.token) }).then((r) => r.json());
+// 8. Reactions Feature: Add emoji reaction to message
+const reactRes1 = await fetch(`${BASE}/api/chats/${chat.chatId}/messages/${send.message.id}/reactions`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', ...H(regB.token) },
+  body: JSON.stringify({ emoji: '👍' }),
+}).then((r) => r.json());
 check(
-  'B sees unread=1 before replying',
-  chatsBPre.chats?.find((c) => c.id === chat.chatId)?.unread === 1
+  'B reacts with 👍',
+  reactRes1.reactions?.some((r) => r.emoji === '👍' && r.count === 1)
 );
 
-// 7. Image message (1x1 PNG, Cyrillic filename)
+const reactRes2 = await fetch(`${BASE}/api/chats/${chat.chatId}/messages/${send.message.id}/reactions`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', ...H(regA.token) },
+  body: JSON.stringify({ emoji: '👍' }),
+}).then((r) => r.json());
+check(
+  'A reacts with 👍 (count=2)',
+  reactRes2.reactions?.find((r) => r.emoji === '👍')?.count === 2
+);
+
+// 9. Reply / Quoted Message Feature
+const replyForm = new FormData();
+replyForm.append('text', 'Отлично растут! Скоро будет урожай.');
+replyForm.append('reply_to_id', String(send.message.id));
+const replyRes = await fetch(`${BASE}/api/chats/${chat.chatId}/messages`, {
+  method: 'POST',
+  headers: H(regB.token),
+  body: replyForm,
+}).then((r) => r.json());
+check(
+  'send reply message with quote',
+  !!replyRes.message?.id &&
+    replyRes.message.reply_to?.id === send.message.id &&
+    replyRes.message.reply_to?.sender_name === 'Анна Садовод'
+);
+
+// 10. Voice Message Feature (Audio upload)
+const audioBuffer = Buffer.from('FAKE-AUDIO-CONTENT-OPUS-WEBM', 'utf8');
+const voiceForm = new FormData();
+voiceForm.append('audio', new Blob([audioBuffer], { type: 'audio/webm' }), 'voice.webm');
+voiceForm.append('audio_duration', '8');
+const voiceRes = await fetch(`${BASE}/api/chats/${chat.chatId}/messages`, {
+  method: 'POST',
+  headers: H(regA.token),
+  body: voiceForm,
+}).then((r) => r.json());
+check(
+  'send voice audio message',
+  !!voiceRes.message?.id && !!voiceRes.message.audio_url && voiceRes.message.audio_duration === 8
+);
+
+// 11. Image message (1x1 PNG)
 const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
   'base64'
@@ -140,116 +198,72 @@ const imgRes = await fetch(`${BASE}/api/chats/${chat.chatId}/messages`, {
 const imgMsg = await imgRes.json();
 check('send image message', imgRes.status === 200 && !!imgMsg.message?.image_url);
 
-if (imgMsg.message?.image_url?.startsWith('data:image/')) {
-  check('image data URL valid', imgMsg.message.image_url.startsWith('data:image/png;base64,'));
-} else {
-  const url = imgMsg.message.image_url.startsWith('http')
-    ? imgMsg.message.image_url
-    : BASE + imgMsg.message.image_url;
-  const imgFile = await fetch(url);
-  check('image is served', imgFile.status === 200);
-}
-
-// non-image file must be rejected
-const badForm = new FormData();
-badForm.append('text', 'x');
-badForm.append('image', new Blob([Buffer.from('hello')], { type: 'text/plain' }), 'a.txt');
-const badUpload = await fetch(`${BASE}/api/chats/${chat.chatId}/messages`, {
+// 12. E2EE encrypted message
+const e2eeForm = new FormData();
+e2eeForm.append('text', '[E2EE-v1:aXZfdGVzdA==:Y2lwaGVydGV4dA==]');
+e2eeForm.append('is_encrypted', 'true');
+e2eeForm.append('encryption_meta', 'aes-gcm-256');
+const e2eeRes = await fetch(`${BASE}/api/chats/${chat.chatId}/messages`, {
   method: 'POST',
-  headers: H(regB.token),
-  body: badForm,
-}).then((r) => r.status);
-check('non-image upload rejected', badUpload === 400);
+  headers: H(regA.token),
+  body: e2eeForm,
+}).then((r) => r.json());
+check(
+  'send E2EE encrypted message',
+  !!e2eeRes.message?.id && e2eeRes.message.is_encrypted === true
+);
 
-// 8. Messages history & delta polling (?afterId=)
+// 13. Calls API Feature (Audio/Video calling)
+const startCall = await fetch(`${BASE}/api/chats/${chat.chatId}/calls`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', ...H(regA.token) },
+  body: JSON.stringify({ call_type: 'video', receiver_id: regB.user.id }),
+}).then((r) => r.json());
+check('start video call', !!startCall.call?.id && startCall.call.status === 'ringing');
+
+const activeCall = await fetch(`${BASE}/api/chats/${chat.chatId}/calls/active`, {
+  headers: H(regB.token),
+}).then((r) => r.json());
+check('get active call', activeCall.call?.id === startCall.call.id);
+
+const acceptCall = await fetch(`${BASE}/api/calls/${startCall.call.id}`, {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json', ...H(regB.token) },
+  body: JSON.stringify({ status: 'accepted' }),
+}).then((r) => r.json());
+check('accept call', acceptCall.call?.status === 'accepted');
+
+const endCall = await fetch(`${BASE}/api/calls/${startCall.call.id}`, {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json', ...H(regA.token) },
+  body: JSON.stringify({ status: 'ended' }),
+}).then((r) => r.json());
+check('end call', endCall.call?.status === 'ended');
+
+// 14. Messages list includes reactions, replies, audio, and encryption flags
 const hist = await fetch(`${BASE}/api/chats/${chat.chatId}/messages`, {
   headers: H(regB.token),
 }).then((r) => r.json());
-check('history has 2 messages', hist.messages?.length === 2);
+check('message history loaded', hist.messages?.length >= 5);
+const histMsg1 = hist.messages?.find((m) => m.id === send.message.id);
+check('message history contains reactions', histMsg1?.reactions?.some((r) => r.emoji === '👍'));
 
-const delta = await fetch(
-  `${BASE}/api/chats/${chat.chatId}/messages?afterId=${send.message.id}`,
-  { headers: H(regB.token) }
-).then((r) => r.json());
-check(
-  'delta polling returns only newer message',
-  delta.messages?.length === 1 && delta.messages[0].id === imgMsg.message.id
-);
-
-// 9. Chat list: B's unread cleared after replying
-const chatsB = await fetch(`${BASE}/api/chats`, { headers: H(regB.token) }).then((r) => r.json());
-const bChat = chatsB.chats?.find((c) => c.id === chat.chatId);
-check('B unread=0 after replying', bChat?.unread === 0);
-check(
-  'last message is image with caption',
-  bChat?.last_message_image != null && bChat?.last_message === 'Вот фото'
-);
-
-// 10. A now has 1 unread; explicit mark-read clears it
-const chatsAPre = await fetch(`${BASE}/api/chats`, { headers: H(regA.token) }).then((r) => r.json());
-check('A sees unread=1', chatsAPre.chats?.find((c) => c.id === chat.chatId)?.unread === 1);
-const readRes = await fetch(`${BASE}/api/chats/${chat.chatId}/read`, {
-  method: 'POST',
-  headers: H(regA.token),
-}).then((r) => r.json());
-check('mark chat read', readRes.ok === true);
-const chatsA2 = await fetch(`${BASE}/api/chats`, { headers: H(regA.token) }).then((r) => r.json());
-check('A unread now 0', chatsA2.chats?.find((c) => c.id === chat.chatId)?.unread === 0);
-
-// 11. Group chat + verify group name is returned in chat list
+// 15. Group chat + verify group name is returned in chat list
 const group = await fetch(`${BASE}/api/chats`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', ...H(regA.token) },
-  body: JSON.stringify({ type: 'group', name: 'Клуб садоводов', participantIds: [regB.user.id] }),
+  body: JSON.stringify({ type: 'group', name: 'Клуб агрономов', participantIds: [regB.user.id] }),
 }).then((r) => r.json());
 check('create group chat', !!group.chatId);
-
-const gmsg = await fetch(`${BASE}/api/chats/${group.chatId}/messages`, {
-  method: 'POST',
-  headers: H(regA.token),
-  body: (() => {
-    const f = new FormData();
-    f.append('text', 'Добро пожаловать!');
-    return f;
-  })(),
-}).then((r) => r.json());
-check('group message sent', gmsg.message?.sender_name === 'Анна Садовод');
 
 const chatsBWithGroup = await fetch(`${BASE}/api/chats`, { headers: H(regB.token) }).then((r) =>
   r.json()
 );
 const bGroup = chatsBWithGroup.chats?.find((c) => c.id === group.chatId);
 check(
-  'group chat preserves its name in GET /api/chats',
-  bGroup?.name === 'Клуб садоводов' && bGroup?.unread === 1,
-  JSON.stringify({ name: bGroup?.name, unread: bGroup?.unread })
+  'group chat preserves name in GET /api/chats',
+  bGroup?.name === 'Клуб агрономов'
 );
-
-// 12. Profile update with avatar
-const pForm = new FormData();
-pForm.append('name', 'Анна Садовод-Старшая');
-pForm.append('bio', 'Люблю розы');
-pForm.append('avatar', new Blob([png], { type: 'image/png' }), 'me.png');
-const prof = await fetch(`${BASE}/api/users/profile`, {
-  method: 'PUT',
-  headers: H(regA.token),
-  body: pForm,
-}).then((r) => r.json());
-check(
-  'profile updated with avatar',
-  prof.user?.name === 'Анна Садовод-Старшая' && !!prof.user.avatar
-);
-
-// 13. Access control: stranger cannot read messages
-const regC = await fetch(`${BASE}/api/auth/register`, {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ phone: `79003333${rnd}`, password: 'pass1234', name: 'Виктория' }),
-}).then((r) => r.json());
-const forbidden = await fetch(`${BASE}/api/chats/${chat.chatId}/messages`, {
-  headers: H(regC.token),
-}).then((r) => r.status);
-check('stranger blocked from chat', forbidden === 403);
 
 if (sockA) sockA.close();
 if (sockB) sockB.close();

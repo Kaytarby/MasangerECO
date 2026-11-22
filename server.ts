@@ -40,7 +40,7 @@ async function startServer() {
   const apiApp = createApiApp({
     store,
     realtime: 'socket.io',
-    maxUploadBytes: 10 * 1024 * 1024,
+    maxUploadBytes: 20 * 1024 * 1024,
     jwtSecret: JWT_SECRET,
     onMessageCreated: (message: MessageRecord, participantIds: number[]) => {
       if (!io) return;
@@ -49,6 +49,22 @@ async function startServer() {
         ...participantIds.map((id) => `user_${id}`),
       ];
       io.to(rooms).emit('new_message', message);
+    },
+    onReactionUpdated: (payload, participantIds) => {
+      if (!io) return;
+      const rooms = [
+        `chat_${payload.chatId}`,
+        ...participantIds.map((id) => `user_${id}`),
+      ];
+      io.to(rooms).emit('reaction_updated', payload);
+    },
+    onCallUpdated: (call, participantIds) => {
+      if (!io) return;
+      const rooms = [
+        `chat_${call.chat_id}`,
+        ...participantIds.map((id) => `user_${id}`),
+      ];
+      io.to(rooms).emit('call_updated', call);
     },
   });
 
@@ -100,6 +116,22 @@ async function startServer() {
         }
       } catch {
         // Ignore
+      }
+    });
+
+    socket.on('call_signal', (payload: { chatId: number; signal: any; targetUserId?: number }) => {
+      if (payload.targetUserId) {
+        io?.to(`user_${payload.targetUserId}`).emit('call_signal', {
+          senderUserId: userId,
+          signal: payload.signal,
+          chatId: payload.chatId,
+        });
+      } else {
+        socket.to(`chat_${payload.chatId}`).emit('call_signal', {
+          senderUserId: userId,
+          signal: payload.signal,
+          chatId: payload.chatId,
+        });
       }
     });
   });

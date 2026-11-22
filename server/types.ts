@@ -6,6 +6,9 @@ export interface PublicUser {
   name: string;
   bio?: string | null;
   avatar?: string | null;
+  status_emoji?: string | null;
+  status_text?: string | null;
+  status_updated_at?: string | null;
 }
 
 export interface StoredUser extends PublicUser {
@@ -19,14 +22,37 @@ export interface ChatSummary {
   name: string | null;
   avatar: string | null;
   other_user_id?: number;
+  other_user_status_emoji?: string | null;
+  other_user_status_text?: string | null;
   created_at: string;
   last_message: string | null;
   last_message_image: string | null;
+  last_message_audio?: string | null;
   last_message_time: string | null;
   last_message_id: number | null;
   last_message_sender_id: number | null;
   last_message_sender_name: string | null;
   unread: number;
+}
+
+export interface MessageReactionUser {
+  id: number;
+  name: string;
+}
+
+export interface MessageReactionGroup {
+  emoji: string;
+  count: number;
+  users: MessageReactionUser[];
+}
+
+export interface QuotedMessage {
+  id: number;
+  text: string | null;
+  image_url: string | null;
+  audio_url?: string | null;
+  sender_id: number;
+  sender_name: string;
 }
 
 export interface MessageRecord {
@@ -35,9 +61,30 @@ export interface MessageRecord {
   sender_id: number;
   text: string | null;
   image_url: string | null;
+  audio_url?: string | null;
+  audio_duration?: number | null;
+  reply_to_id?: number | null;
+  reply_to?: QuotedMessage | null;
+  reactions?: MessageReactionGroup[];
+  is_encrypted?: boolean;
+  encryption_meta?: string | null;
   created_at: string;
   sender_name: string;
   sender_avatar: string | null;
+}
+
+export interface CallRecord {
+  id: number;
+  chat_id: number;
+  caller_id: number;
+  caller_name: string;
+  caller_avatar: string | null;
+  receiver_id?: number | null;
+  call_type: 'audio' | 'video';
+  status: 'ringing' | 'accepted' | 'ended' | 'declined' | 'missed';
+  signal_data?: string | null;
+  created_at: string;
+  ended_at?: string | null;
 }
 
 export interface UploadInput {
@@ -54,6 +101,16 @@ export interface HealthReport {
   hint?: string;
 }
 
+export interface CreateMessageData {
+  text?: string | null;
+  imageUrl?: string | null;
+  audioUrl?: string | null;
+  audioDuration?: number | null;
+  replyToId?: number | null;
+  isEncrypted?: boolean;
+  encryptionMeta?: string | null;
+}
+
 export interface StorageAdapter {
   readonly mode: StorageMode;
   checkHealth(): Promise<HealthReport>;
@@ -64,7 +121,11 @@ export interface StorageAdapter {
   listOtherUsers(currentUserId: number): Promise<PublicUser[]>;
   updateUserProfile(
     userId: number,
-    data: { name: string; bio: string; avatarUrl: string | null }
+    data: { name: string; bio: string; avatarUrl: string | null; status_emoji?: string | null; status_text?: string | null }
+  ): Promise<PublicUser>;
+  updateUserStatus(
+    userId: number,
+    status: { emoji: string | null; text: string | null }
   ): Promise<PublicUser>;
 
   listChatsForUser(userId: number): Promise<ChatSummary[]>;
@@ -78,13 +139,33 @@ export interface StorageAdapter {
   getChatParticipantIds(chatId: number): Promise<number[]>;
 
   listMessages(chatId: number, afterId?: number): Promise<MessageRecord[]>;
+  getMessageById(messageId: number): Promise<MessageRecord | null>;
   createMessage(
     chatId: number,
     senderId: number,
-    data: { text: string | null; imageUrl: string | null }
+    data: CreateMessageData
   ): Promise<MessageRecord>;
+  toggleReaction(
+    messageId: number,
+    userId: number,
+    emoji: string
+  ): Promise<{ reactions: MessageReactionGroup[]; messageId: number; chatId: number }>;
   markChatRead(chatId: number, userId: number): Promise<void>;
 
+  createCall(
+    chatId: number,
+    callerId: number,
+    callType: 'audio' | 'video',
+    receiverId?: number | null
+  ): Promise<CallRecord>;
+  updateCallStatus(
+    callId: number,
+    status: 'accepted' | 'ended' | 'declined' | 'missed',
+    signalData?: string | null
+  ): Promise<CallRecord>;
+  getActiveCall(chatId: number): Promise<CallRecord | null>;
+
+  saveMedia(file: UploadInput, folder: 'messages' | 'avatars' | 'audio'): Promise<string>;
   saveImage(file: UploadInput, folder: 'messages' | 'avatars'): Promise<string>;
 }
 
@@ -105,11 +186,24 @@ export const MIME_EXTENSIONS: Record<string, string> = {
   'image/gif': '.gif',
   'image/svg+xml': '.svg',
   'image/avif': '.avif',
+  'audio/webm': '.webm',
+  'audio/ogg': '.ogg',
+  'audio/wav': '.wav',
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/aac': '.aac',
+  'audio/flac': '.flac',
 };
 
-export function extensionForImage(mimetype: string, originalname: string): string {
+export function extensionForMedia(mimetype: string, originalname: string): string {
   const fromMime = MIME_EXTENSIONS[mimetype.toLowerCase()];
   if (fromMime) return fromMime;
-  const match = originalname.toLowerCase().match(/\.(jpe?g|png|webp|gif|svg|avif)$/);
-  return match ? match[0] : '.jpg';
+  const match = originalname.toLowerCase().match(/\.(jpe?g|png|webp|gif|svg|avif|webm|ogg|wav|mp3|m4a|aac|flac)$/);
+  return match ? match[0] : (mimetype.startsWith('audio/') ? '.webm' : '.jpg');
+}
+
+export function extensionForImage(mimetype: string, originalname: string): string {
+  return extensionForMedia(mimetype, originalname);
 }

@@ -3,7 +3,7 @@ import express, { Express, NextFunction, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
-import { AppError, MessageRecord, StorageAdapter } from './types.js';
+import { AppError, CreateMessageData, MessageRecord, StorageAdapter } from './types.js';
 
 export type RealtimeMode = 'socket.io' | 'polling';
 
@@ -13,6 +13,11 @@ export interface CreateAppOptions {
   maxUploadBytes?: number;
   jwtSecret?: string;
   onMessageCreated?: (message: MessageRecord, participantIds: number[]) => void;
+  onReactionUpdated?: (
+    payload: { reactions: any[]; messageId: number; chatId: number },
+    participantIds: number[]
+  ) => void;
+  onCallUpdated?: (call: any, participantIds: number[]) => void;
 }
 
 export function resolveJwtSecret(): string {
@@ -49,9 +54,11 @@ export function createApiApp(options: CreateAppOptions): Express {
   const {
     store,
     realtime,
-    maxUploadBytes = 10 * 1024 * 1024,
+    maxUploadBytes = 20 * 1024 * 1024,
     jwtSecret = resolveJwtSecret(),
     onMessageCreated,
+    onReactionUpdated,
+    onCallUpdated,
   } = options;
 
   const maxUploadMb = Math.round((maxUploadBytes / (1024 * 1024)) * 10) / 10;
@@ -83,16 +90,22 @@ export function createApiApp(options: CreateAppOptions): Express {
     next();
   });
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '2mb' }));
 
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: maxUploadBytes },
     fileFilter: (_req, file, cb) => {
-      if (file.mimetype.startsWith('image/')) {
+      const mime = file.mimetype.toLowerCase();
+      if (
+        mime.startsWith('image/') ||
+        mime.startsWith('audio/') ||
+        mime === 'video/webm' ||
+        mime === 'application/octet-stream'
+      ) {
         cb(null, true);
       } else {
-        cb(new AppError(400, 'Можно загружать только изображения'));
+        cb(new AppError(400, 'Поддерживаются только изображения и аудиофайлы'));
       }
     },
   });
@@ -117,6 +130,14 @@ export function createApiApp(options: CreateAppOptions): Express {
         ...health,
         realtime,
         maxUploadBytes,
+        features: {
+          reactions: true,
+          replies: true,
+          voice_messages: true,
+          calls: true,
+          e2ee: true,
+          statuses: true,
+        },
         time: new Date().toISOString(),
       });
     })
@@ -204,6 +225,9 @@ export function createApiApp(options: CreateAppOptions): Express {
     asyncRoute(async (req: any, res) => {
       const name = String(req.body?.name || '').trim();
       const bio = String(req.body?.bio || '');
+      const status_emoji = req.body?.status_emoji !== undefined ? String(req.body.status_emoji || '') || null : undefined;
+      const status_text = req.body?.status_text !== undefined ? String(req.body.status_text || '') || null : undefined;
+
       if (!name) return res.status(400).json({ error: 'Имя не может быть пустым' });
 
       let avatarUrl: string | null = null;
@@ -211,7 +235,26 @@ export function createApiApp(options: CreateAppOptions): Express {
         avatarUrl = await store.saveImage(req.file, 'avatars');
       }
 
-      const user = await store.updateUserProfile(Number(req.user.id), { name, bio, avatarUrl });
+      const user = await store.updateUserProfile(Number(req.user.id), {
+        name,
+        bio,
+        avatarUrl,
+        status_emoji,
+        status_text,
+      });
+      res.json({ user });
+    })
+  );
+
+  // Status updates
+  app.put(
+    '/api/users/status',
+    authenticateToken,
+    asyncRoute(async (req: any, res) => {
+      const emoji = req.body?.emoji ? String(req.body.emoji).trim() : null;
+      const text = req.body?.text ? String(req.body.text).trim() : null;
+
+      const user = await store.updateUserStatus(Number(req.user.id), { emoji, text });
       res.json({ user });
     })
   );
@@ -274,30 +317,53 @@ export function createApiApp(options: CreateAppOptions): Express {
   app.post(
     '/api/chats/:id/messages',
     authenticateToken,
-    upload.single('image'),
+    upload.fields([
+      { name: 'image', maxCount: 1 },
+      { name: 'audio', maxCount: 1 },
+    ]),
     asyncRoute(async (req: any, res) => {
       const chatId = parsePositiveInt(req.params.id);
       if (!chatId) return res.status(400).json({ error: 'Некорректный ID чата' });
-
-      const text = String(req.body?.text || '').trim();
-      if (!text && !req.file) {
-        return res.status(400).json({ error: 'Пустое сообщение' });
-      }
 
       const userId = Number(req.user.id);
       if (!(await store.isParticipant(chatId, userId))) {
         return res.status(403).json({ error: 'Вы не в этом чате' });
       }
 
-      let imageUrl: string | null = null;
-      if (req.file) {
-        imageUrl = await store.saveImage(req.file, 'messages');
+      const text = String(req.body?.text || '').trim();
+      const files = req.files as { [fieldname: string]: Express.Multer.File[] } | undefined;
+      const imageFile = files?.['image']?.[0];
+      const audioFile = files?.['audio']?.[0];
+      const audioDuration = req.body?.audio_duration ? Number(req.body.audio_duration) : null;
+      const replyToId = parsePositiveInt(req.body?.reply_to_id);
+      const isEncrypted = req.body?.is_encrypted === 'true' || req.body?.is_encrypted === true;
+      const encryptionMeta = req.body?.encryption_meta ? String(req.body.encryption_meta) : null;
+
+      if (!text && !imageFile && !audioFile) {
+        return res.status(400).json({ error: 'Пустое сообщение' });
       }
 
-      const message = await store.createMessage(chatId, userId, {
+      let imageUrl: string | null = null;
+      if (imageFile) {
+        imageUrl = await store.saveImage(imageFile, 'messages');
+      }
+
+      let audioUrl: string | null = null;
+      if (audioFile) {
+        audioUrl = await store.saveMedia(audioFile, 'audio');
+      }
+
+      const messageData: CreateMessageData = {
         text: text || null,
         imageUrl,
-      });
+        audioUrl,
+        audioDuration,
+        replyToId,
+        isEncrypted,
+        encryptionMeta,
+      };
+
+      const message = await store.createMessage(chatId, userId, messageData);
 
       if (onMessageCreated) {
         const participantIds = await store.getChatParticipantIds(chatId);
@@ -305,6 +371,107 @@ export function createApiApp(options: CreateAppOptions): Express {
       }
 
       res.json({ message });
+    })
+  );
+
+  // Message Reactions
+  app.post(
+    '/api/chats/:id/messages/:messageId/reactions',
+    authenticateToken,
+    asyncRoute(async (req: any, res) => {
+      const chatId = parsePositiveInt(req.params.id);
+      const messageId = parsePositiveInt(req.params.messageId);
+      const emoji = String(req.body?.emoji || '').trim();
+
+      if (!chatId || !messageId) {
+        return res.status(400).json({ error: 'Некорректные параметры' });
+      }
+      if (!emoji) {
+        return res.status(400).json({ error: 'Укажите эмодзи для реакции' });
+      }
+
+      const userId = Number(req.user.id);
+      if (!(await store.isParticipant(chatId, userId))) {
+        return res.status(403).json({ error: 'Вы не в этом чате' });
+      }
+
+      const result = await store.toggleReaction(messageId, userId, emoji);
+
+      if (onReactionUpdated) {
+        const participantIds = await store.getChatParticipantIds(chatId);
+        onReactionUpdated(result, participantIds);
+      }
+
+      res.json(result);
+    })
+  );
+
+  // Audio / Video Calls
+  app.post(
+    '/api/chats/:id/calls',
+    authenticateToken,
+    asyncRoute(async (req: any, res) => {
+      const chatId = parsePositiveInt(req.params.id);
+      if (!chatId) return res.status(400).json({ error: 'Некорректный ID чата' });
+
+      const userId = Number(req.user.id);
+      if (!(await store.isParticipant(chatId, userId))) {
+        return res.status(403).json({ error: 'Вы не в этом чате' });
+      }
+
+      const callType = req.body?.call_type === 'video' ? 'video' : 'audio';
+      const receiverId = parsePositiveInt(req.body?.receiver_id);
+
+      const call = await store.createCall(chatId, userId, callType, receiverId);
+
+      if (onCallUpdated) {
+        const participantIds = await store.getChatParticipantIds(chatId);
+        onCallUpdated(call, participantIds);
+      }
+
+      res.json({ call });
+    })
+  );
+
+  app.get(
+    '/api/chats/:id/calls/active',
+    authenticateToken,
+    asyncRoute(async (req: any, res) => {
+      const chatId = parsePositiveInt(req.params.id);
+      if (!chatId) return res.status(400).json({ error: 'Некорректный ID чата' });
+
+      const userId = Number(req.user.id);
+      if (!(await store.isParticipant(chatId, userId))) {
+        return res.status(403).json({ error: 'Вы не в этом чате' });
+      }
+
+      const call = await store.getActiveCall(chatId);
+      res.json({ call });
+    })
+  );
+
+  app.put(
+    '/api/calls/:callId',
+    authenticateToken,
+    asyncRoute(async (req: any, res) => {
+      const callId = parsePositiveInt(req.params.callId);
+      if (!callId) return res.status(400).json({ error: 'Некорректный ID звонка' });
+
+      const status = req.body?.status;
+      const validStatuses = ['accepted', 'ended', 'declined', 'missed'];
+      if (!validStatuses.includes(status)) {
+        return res.status(400).json({ error: 'Недопустимый статус звонка' });
+      }
+
+      const signalData = req.body?.signal_data ? String(req.body.signal_data) : undefined;
+      const call = await store.updateCallStatus(callId, status, signalData);
+
+      if (onCallUpdated) {
+        const participantIds = await store.getChatParticipantIds(call.chat_id);
+        onCallUpdated(call, participantIds);
+      }
+
+      res.json({ call });
     })
   );
 
