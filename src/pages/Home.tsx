@@ -49,6 +49,7 @@ export default function Home() {
   const [chats, setChats] = useState<any[]>([]);
   const [messages, setMessages] = useState<any[]>([]);
   const [decryptedTexts, setDecryptedTexts] = useState<Map<number, string>>(new Map());
+  const [decryptedPreviews, setDecryptedPreviews] = useState<Map<number, string>>(new Map());
   const [selectedChat, setSelectedChat] = useState<any | null>(null);
 
   const [text, setText] = useState('');
@@ -114,6 +115,27 @@ export default function Home() {
       cancelled = true;
     };
   }, [selectedChat?.id, messages]);
+
+  // Decrypt last message preview in chat list
+  useEffect(() => {
+    if (chats.length === 0) return;
+    let active = true;
+    async function decryptChatPreviews() {
+      const nextMap = new Map<number, string>();
+      for (const c of chats) {
+        if (c.last_message && isEncryptedPayload(c.last_message)) {
+          const key = getStoredChatKey(c.id);
+          const res = await decryptMessage(c.last_message, key);
+          nextMap.set(c.id, res.text);
+        }
+      }
+      if (active) setDecryptedPreviews(nextMap);
+    }
+    decryptChatPreviews();
+    return () => {
+      active = false;
+    };
+  }, [chats]);
 
   const showNotification = useCallback((senderName: string, bodyText: string | null) => {
     if ('Notification' in window && Notification.permission === 'granted') {
@@ -631,7 +653,10 @@ export default function Home() {
       return c.last_message ? `📷 ${c.last_message}` : '📷 Фотография';
     }
     if (!c.last_message) return 'Нет сообщений';
-    if (isEncryptedPayload(c.last_message)) return '🔒 Зашифрованное сообщение';
+    if (isEncryptedPayload(c.last_message)) {
+      const decrypted = decryptedPreviews.get(c.id);
+      return decrypted ? `🔒 ${decrypted}` : '🔒 Зашифрованное сообщение';
+    }
     return c.last_message;
   };
 

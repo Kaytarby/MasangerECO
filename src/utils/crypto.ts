@@ -135,7 +135,10 @@ export function setStoredChatKey(chatId: number, key: string): void {
 }
 
 export function isChatE2EEEnabled(chatId: number): boolean {
-  return localStorage.getItem(`eco_chat_e2ee_enabled_${chatId}`) === 'true';
+  const val = localStorage.getItem(`eco_chat_e2ee_enabled_${chatId}`);
+  // Default to enabled (true) so every conversation is end-to-end encrypted out of the box
+  if (val === null) return true;
+  return val === 'true';
 }
 
 export function setChatE2EEEnabled(chatId: number, enabled: boolean): void {
