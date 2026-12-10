@@ -21,6 +21,7 @@ export interface ChatSummary {
   type: 'direct' | 'group';
   name: string | null;
   avatar: string | null;
+  description?: string | null;
   other_user_id?: number;
   other_user_status_emoji?: string | null;
   other_user_status_text?: string | null;
@@ -33,6 +34,27 @@ export interface ChatSummary {
   last_message_sender_id: number | null;
   last_message_sender_name: string | null;
   unread: number;
+}
+
+export interface ChatParticipant {
+  id: number;
+  name: string;
+  phone: string;
+  avatar: string | null;
+  status_emoji: string | null;
+  status_text: string | null;
+  role: 'admin' | 'member';
+}
+
+export interface ChatDetails {
+  id: number;
+  type: 'direct' | 'group';
+  name: string | null;
+  avatar: string | null;
+  description?: string | null;
+  owner_id?: number | null;
+  created_at: string;
+  participants: ChatParticipant[];
 }
 
 export interface MessageReactionUser {
@@ -129,12 +151,30 @@ export interface StorageAdapter {
   ): Promise<PublicUser>;
 
   listChatsForUser(userId: number): Promise<ChatSummary[]>;
+  getChatDetails(chatId: number, userId: number): Promise<ChatDetails | null>;
   createDirectChat(userId: number, otherId: number): Promise<{ chatId: number }>;
   createGroupChat(
     userId: number,
     name: string,
     participantIds: number[]
   ): Promise<{ chatId: number }>;
+  updateGroup(
+    chatId: number,
+    userId: number,
+    data: { name?: string; description?: string; avatarUrl?: string | null }
+  ): Promise<ChatDetails>;
+  addGroupParticipants(
+    chatId: number,
+    userId: number,
+    participantIds: number[]
+  ): Promise<ChatDetails>;
+  removeGroupParticipant(
+    chatId: number,
+    userId: number,
+    targetUserId: number
+  ): Promise<void>;
+  deleteGroup(chatId: number, userId: number): Promise<void>;
+
   isParticipant(chatId: number, userId: number): Promise<boolean>;
   getChatParticipantIds(chatId: number): Promise<number[]>;
 

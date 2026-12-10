@@ -23,12 +23,19 @@ import {
   X,
   Check,
   CheckCheck,
+  Bell,
+  Info,
+  Download,
+  Smartphone,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AudioPlayer, AudioRecorder } from '../components/AudioMessage';
 import { CallModal, ActiveCallState } from '../components/CallModal';
 import { StatusPickerModal } from '../components/StatusPickerModal';
 import { E2EEVerificationModal } from '../components/E2EEVerificationModal';
+import { NotificationSettingsModal } from '../components/NotificationSettingsModal';
+import { GroupSettingsModal, GroupDetails } from '../components/GroupSettingsModal';
+import { playNotificationSound, showBrowserNotification } from '../utils/notifications';
 import {
   encryptMessage,
   decryptMessage,
@@ -63,8 +70,15 @@ export default function Home() {
   const [showUsers, setShowUsers] = useState(false);
   const [showStatusModal, setShowStatusModal] = useState(false);
   const [showE2EEModal, setShowE2EEModal] = useState(false);
+  const [showGroupSettingsModal, setShowGroupSettingsModal] = useState(false);
+  const [showNotificationModal, setShowNotificationModal] = useState(false);
   const [activeCall, setActiveCall] = useState<ActiveCallState | null>(null);
   const [activeReactionMenuMsgId, setActiveReactionMenuMsgId] = useState<number | null>(null);
+
+  // PWA install state
+  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+  const [canInstallPwa, setCanInstallPwa] = useState(false);
+  const [dismissInstallBanner, setDismissInstallBanner] = useState(false);
 
   // E2EE state for active chat
   const [isE2EEActive, setIsE2EEActive] = useState<boolean>(false);
@@ -137,17 +151,36 @@ export default function Home() {
     };
   }, [chats]);
 
-  const showNotification = useCallback((senderName: string, bodyText: string | null) => {
-    if ('Notification' in window && Notification.permission === 'granted') {
-      try {
-        new Notification(`Новое сообщение от ${senderName}`, {
-          body: bodyText || '📷 Вложение',
-          icon: '/favicon.svg',
-        });
-      } catch {
-        // Ignore notification restrictions
-      }
+  // PWA install prompt listener
+  useEffect(() => {
+    const handleBeforeInstall = (e: any) => {
+      e.preventDefault();
+      setDeferredPrompt(e);
+      setCanInstallPwa(true);
+    };
+
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+    };
+  }, []);
+
+  const handleInstallApp = async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    const { outcome } = await deferredPrompt.userChoice;
+    if (outcome === 'accepted') {
+      setCanInstallPwa(false);
+      setDeferredPrompt(null);
     }
+  };
+
+  const showNotification = useCallback((senderName: string, bodyText: string | null) => {
+    playNotificationSound();
+    showBrowserNotification({
+      title: `🌿 ${senderName}`,
+      body: bodyText || 'Новое сообщение в чате',
+    });
   }, []);
 
   const markRead = useCallback(
@@ -272,13 +305,28 @@ export default function Home() {
     if (!socket) return;
 
     const onNewMessage = (msg: any) => {
+      if (msg.sender_id !== user?.id) {
+        playNotificationSound();
+        if (document.hidden || !selectedChat || msg.chat_id !== selectedChat.id) {
+          showBrowserNotification({
+            title: `🌿 ${msg.sender_name || 'Эко-культура'}`,
+            body: msg.audio_url
+              ? '🎙️ Аудиосообщение'
+              : msg.image_url
+              ? '📷 Фотография'
+              : msg.text || 'Новое сообщение',
+            onClick: () => {
+              window.focus();
+            },
+          });
+        }
+      }
+
       if (selectedChat && msg.chat_id === selectedChat.id) {
         appendMessages([msg], true);
         if (msg.sender_id !== user?.id) {
           markRead(selectedChat.id);
         }
-      } else if (msg.sender_id !== user?.id) {
-        showNotification(msg.sender_name || 'Собеседник', msg.text);
       }
       fetchChats(false);
     };
@@ -707,6 +755,55 @@ export default function Home() {
         />
       )}
 
+      {/* Notification & PWA Settings Modal */}
+      {showNotificationModal && (
+        <NotificationSettingsModal
+          onClose={() => setShowNotificationModal(false)}
+          deferredPrompt={deferredPrompt}
+          onInstallApp={handleInstallApp}
+        />
+      )}
+
+      {/* Group Info & Management Modal */}
+      {showGroupSettingsModal && selectedChat && selectedChat.type === 'group' && (
+        <GroupSettingsModal
+          chatId={selectedChat.id}
+          currentUserId={user?.id || 0}
+          token={token}
+          onClose={() => setShowGroupSettingsModal(false)}
+          onGroupUpdated={(updated) => {
+            setSelectedChat((prev: any) => ({
+              ...prev,
+              name: updated.name,
+              avatar: updated.avatar,
+              description: updated.description,
+            }));
+            setChats((prev) =>
+              prev.map((c) =>
+                c.id === updated.id
+                  ? {
+                      ...c,
+                      name: updated.name,
+                      avatar: updated.avatar,
+                      description: updated.description,
+                    }
+                  : c
+              )
+            );
+          }}
+          onGroupDeleted={(deletedChatId) => {
+            setSelectedChat(null);
+            setChats((prev) => prev.filter((c) => c.id !== deletedChatId));
+            fetchChats(false);
+          }}
+          onGroupLeft={(leftChatId) => {
+            setSelectedChat(null);
+            setChats((prev) => prev.filter((c) => c.id !== leftChatId));
+            fetchChats(false);
+          }}
+        />
+      )}
+
       {/* Sidebar */}
       <div
         className={`w-full md:w-1/3 max-w-[420px] h-full bg-white border-r border-[#d1d7db] flex flex-col ${
@@ -757,6 +854,13 @@ export default function Home() {
           </div>
 
           <div className="flex items-center gap-1 text-[#54656f] shrink-0">
+            <button
+              onClick={() => setShowNotificationModal(true)}
+              title="Уведомления и PWA"
+              className="hover:bg-[#d9dbdf] rounded-full p-2 transition text-emerald-700"
+            >
+              <Bell size={20} />
+            </button>
             <button
               onClick={() => setShowStatusModal(true)}
               title="Статус"
@@ -811,6 +915,39 @@ export default function Home() {
             )}
           </div>
         </div>
+
+        {/* PWA Install Banner */}
+        {canInstallPwa && !dismissInstallBanner && (
+          <div className="mx-2.5 mb-2 p-3 bg-linear-to-r from-emerald-700 to-[#00a884] rounded-xl text-white shadow-xs flex items-center justify-between gap-2 text-xs shrink-0 animate-in fade-in">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-white/20 flex items-center justify-center shrink-0">
+                <Smartphone size={18} />
+              </div>
+              <div className="min-w-0">
+                <div className="font-bold truncate">Приложение «Эко-культура»</div>
+                <div className="text-emerald-100 text-[11px] truncate">
+                  Установите на домашний экран
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleInstallApp}
+                className="px-2.5 py-1 bg-white text-emerald-900 rounded-lg font-bold text-[11px] hover:bg-emerald-50 transition shadow-2xs"
+              >
+                Установить
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissInstallBanner(true)}
+                className="p-1 hover:bg-white/20 rounded-lg text-white transition"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* List Areas */}
         <div className="flex-1 overflow-y-auto">
@@ -1040,8 +1177,28 @@ export default function Home() {
         <div className="flex-1 h-full flex flex-col bg-[#efeae2] relative min-w-0">
           {/* Header */}
           <div className="h-[68px] bg-[#f0f2f5] flex items-center justify-between px-4 py-2 border-l border-[#d1d7db] z-10 w-full shadow-xs shrink-0">
-            <div className="flex items-center gap-3 min-w-0">
-              <button onClick={() => setSelectedChat(null)} className="md:hidden p-1 text-[#54656f]">
+            <div
+              className={`flex items-center gap-3 min-w-0 ${
+                selectedChat.type === 'group'
+                  ? 'cursor-pointer hover:opacity-85 transition-opacity'
+                  : ''
+              }`}
+              onClick={() => {
+                if (selectedChat.type === 'group') {
+                  setShowGroupSettingsModal(true);
+                }
+              }}
+              title={
+                selectedChat.type === 'group' ? 'Нажмите для просмотра и управления группой' : ''
+              }
+            >
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedChat(null);
+                }}
+                className="md:hidden p-1 text-[#54656f]"
+              >
                 <ArrowLeft size={22} />
               </button>
               <div className="relative shrink-0">
@@ -1049,7 +1206,7 @@ export default function Home() {
                   <img
                     src={selectedChat.avatar}
                     alt={selectedChat.name || 'Чат'}
-                    className="w-11 h-11 rounded-full object-cover"
+                    className="w-11 h-11 rounded-full object-cover shadow-xs"
                   />
                 ) : (
                   <div className="w-11 h-11 bg-emerald-600 text-white rounded-full flex items-center justify-center font-bold text-lg shadow-xs">
@@ -1069,7 +1226,10 @@ export default function Home() {
                   </h2>
                   {isE2EEActive && (
                     <span
-                      onClick={() => setShowE2EEModal(true)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setShowE2EEModal(true);
+                      }}
                       className="inline-flex items-center gap-0.5 text-[10px] bg-emerald-100 text-emerald-800 font-semibold px-1.5 py-0.2 rounded-full cursor-pointer hover:bg-emerald-200 transition"
                       title="Сквозное шифрование включено"
                     >
@@ -1083,14 +1243,28 @@ export default function Home() {
                       {selectedChat.other_user_status_emoji} {selectedChat.other_user_status_text}
                     </span>
                   ) : (
-                    <span>{selectedChat.type === 'group' ? 'Группа' : 'Личный чат'}</span>
+                    <span className="truncate">
+                      {selectedChat.type === 'group'
+                        ? selectedChat.description || 'Групповой чат • нажмите для деталей'
+                        : 'Личный чат'}
+                    </span>
                   )}
                 </div>
               </div>
             </div>
 
-            {/* Actions: Audio Call, Video Call, E2EE Modal */}
+            {/* Actions: Group Info, Audio Call, Video Call, E2EE Modal */}
             <div className="flex items-center gap-1 text-[#54656f] shrink-0">
+              {selectedChat.type === 'group' && (
+                <button
+                  type="button"
+                  onClick={() => setShowGroupSettingsModal(true)}
+                  title="Управление группой и участники"
+                  className="p-2 hover:bg-[#d9dbdf] rounded-full transition text-[#008069]"
+                >
+                  <Info size={20} />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => handleStartCall('audio')}

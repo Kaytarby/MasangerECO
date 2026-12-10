@@ -295,6 +295,94 @@ export function createApiApp(options: CreateAppOptions): Express {
     })
   );
 
+  app.get(
+    '/api/chats/:id',
+    authenticateToken,
+    asyncRoute(async (req: any, res) => {
+      const chatId = parsePositiveInt(req.params.id);
+      if (!chatId) return res.status(400).json({ error: 'Некорректный ID чата' });
+
+      const userId = Number(req.user.id);
+      const chat = await store.getChatDetails(chatId, userId);
+      if (!chat) return res.status(404).json({ error: 'Чат не найден' });
+      res.json({ chat });
+    })
+  );
+
+  app.put(
+    '/api/chats/:id',
+    authenticateToken,
+    upload.single('avatar'),
+    asyncRoute(async (req: any, res) => {
+      const chatId = parsePositiveInt(req.params.id);
+      if (!chatId) return res.status(400).json({ error: 'Некорректный ID чата' });
+
+      const userId = Number(req.user.id);
+      const name = req.body?.name !== undefined ? String(req.body.name).trim() : undefined;
+      const description = req.body?.description !== undefined ? String(req.body.description).trim() : undefined;
+
+      let avatarUrl: string | null | undefined = undefined;
+      if (req.file) {
+        avatarUrl = await store.saveImage(req.file, 'avatars');
+      } else if (req.body?.avatar === '' || req.body?.avatar === 'null') {
+        avatarUrl = null;
+      }
+
+      const chat = await store.updateGroup(chatId, userId, {
+        name,
+        description,
+        avatarUrl,
+      });
+
+      res.json({ chat });
+    })
+  );
+
+  app.post(
+    '/api/chats/:id/participants',
+    authenticateToken,
+    asyncRoute(async (req: any, res) => {
+      const chatId = parsePositiveInt(req.params.id);
+      if (!chatId) return res.status(400).json({ error: 'Некорректный ID чата' });
+
+      const userId = Number(req.user.id);
+      const participantIds = Array.isArray(req.body?.participantIds) ? req.body.participantIds : [];
+      if (participantIds.length === 0) {
+        return res.status(400).json({ error: 'Выберите участников для добавления' });
+      }
+
+      const chat = await store.addGroupParticipants(chatId, userId, participantIds);
+      res.json({ chat });
+    })
+  );
+
+  app.delete(
+    '/api/chats/:id/participants/:userId',
+    authenticateToken,
+    asyncRoute(async (req: any, res) => {
+      const chatId = parsePositiveInt(req.params.id);
+      const targetUserId = parsePositiveInt(req.params.userId);
+      if (!chatId || !targetUserId) return res.status(400).json({ error: 'Некорректные параметры' });
+
+      const userId = Number(req.user.id);
+      await store.removeGroupParticipant(chatId, userId, targetUserId);
+      res.json({ ok: true });
+    })
+  );
+
+  app.delete(
+    '/api/chats/:id',
+    authenticateToken,
+    asyncRoute(async (req: any, res) => {
+      const chatId = parsePositiveInt(req.params.id);
+      if (!chatId) return res.status(400).json({ error: 'Некорректный ID чата' });
+
+      const userId = Number(req.user.id);
+      await store.deleteGroup(chatId, userId);
+      res.json({ ok: true });
+    })
+  );
+
   // Messages
   app.get(
     '/api/chats/:id/messages',

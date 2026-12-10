@@ -4,6 +4,8 @@ import path from 'path';
 import {
   AppError,
   CallRecord,
+  ChatDetails,
+  ChatParticipant,
   ChatSummary,
   CreateMessageData,
   HealthReport,
@@ -21,12 +23,15 @@ interface DemoChat {
   type: 'direct' | 'group';
   name: string | null;
   avatar: string | null;
+  description?: string | null;
+  owner_id?: number | null;
   created_at: string;
 }
 
 interface DemoParticipant {
   chat_id: number;
   user_id: number;
+  role: 'admin' | 'member';
   last_read_at: string | null;
 }
 
@@ -276,6 +281,7 @@ export function createDemoStore(customFilePath?: string): StorageAdapter {
           type: chat.type,
           name: displayName || (isDirect ? 'Чат' : 'Группа'),
           avatar: displayAvatar ?? null,
+          description: chat.description ?? null,
           other_user_id: otherUserId,
           other_user_status_emoji: otherUserStatusEmoji,
           other_user_status_text: otherUserStatusText,
@@ -298,6 +304,45 @@ export function createDemoStore(customFilePath?: string): StorageAdapter {
       });
 
       return summaries;
+    },
+
+    async getChatDetails(chatId, userId) {
+      const state = load();
+      if (!state.participants.some((p) => p.chat_id === chatId && p.user_id === userId)) {
+        throw new AppError(403, 'Вы не участник этого чата');
+      }
+
+      const chat = state.chats.find((c) => c.id === chatId);
+      if (!chat) return null;
+
+      const pList = state.participants.filter((p) => p.chat_id === chatId);
+      const participants: ChatParticipant[] = pList
+        .map((p) => {
+          const u = state.users.find((user) => user.id === p.user_id);
+          if (!u) return null;
+          const isOwner = Number(chat.owner_id) === Number(u.id);
+          return {
+            id: u.id,
+            name: u.name,
+            phone: u.phone,
+            avatar: u.avatar ?? null,
+            status_emoji: u.status_emoji ?? null,
+            status_text: u.status_text ?? null,
+            role: isOwner || p.role === 'admin' ? ('admin' as const) : ('member' as const),
+          };
+        })
+        .filter((p): p is ChatParticipant => p !== null);
+
+      return {
+        id: chat.id,
+        type: chat.type,
+        name: chat.name,
+        avatar: chat.avatar,
+        description: chat.description ?? null,
+        owner_id: chat.owner_id ?? null,
+        created_at: chat.created_at,
+        participants,
+      };
     },
 
     async createDirectChat(userId, otherId) {
@@ -327,8 +372,8 @@ export function createDemoStore(customFilePath?: string): StorageAdapter {
 
       state.chats.push(newChat);
       state.participants.push(
-        { chat_id: newChat.id, user_id: userId, last_read_at: timestamp },
-        { chat_id: newChat.id, user_id: otherId, last_read_at: null }
+        { chat_id: newChat.id, user_id: userId, role: 'admin', last_read_at: timestamp },
+        { chat_id: newChat.id, user_id: otherId, role: 'member', last_read_at: null }
       );
 
       save(state);
@@ -343,6 +388,7 @@ export function createDemoStore(customFilePath?: string): StorageAdapter {
         type: 'group',
         name,
         avatar: null,
+        owner_id: userId,
         created_at: timestamp,
       };
 
@@ -350,6 +396,7 @@ export function createDemoStore(customFilePath?: string): StorageAdapter {
       state.participants.push({
         chat_id: newChat.id,
         user_id: userId,
+        role: 'admin',
         last_read_at: timestamp,
       });
 
@@ -366,6 +413,7 @@ export function createDemoStore(customFilePath?: string): StorageAdapter {
           state.participants.push({
             chat_id: newChat.id,
             user_id: otherId,
+            role: 'member',
             last_read_at: null,
           });
         }
@@ -373,6 +421,98 @@ export function createDemoStore(customFilePath?: string): StorageAdapter {
 
       save(state);
       return { chatId: newChat.id };
+    },
+
+    async updateGroup(chatId, userId, { name, description, avatarUrl }) {
+      const state = load();
+      if (!state.participants.some((p) => p.chat_id === chatId && p.user_id === userId)) {
+        throw new AppError(403, 'Вы не участник этой группы');
+      }
+
+      const chat = state.chats.find((c) => c.id === chatId);
+      if (!chat) throw new AppError(404, 'Группа не найдена');
+
+      if (name !== undefined) chat.name = name.trim();
+      if (description !== undefined) chat.description = description.trim();
+      if (avatarUrl !== undefined) chat.avatar = avatarUrl;
+
+      save(state);
+      const details = await this.getChatDetails(chatId, userId);
+      return details!;
+    },
+
+    async addGroupParticipants(chatId, userId, participantIds) {
+      const state = load();
+      if (!state.participants.some((p) => p.chat_id === chatId && p.user_id === userId)) {
+        throw new AppError(403, 'Вы не участник этой группы');
+      }
+
+      const existingIds = state.participants.filter((p) => p.chat_id === chatId).map((p) => p.user_id);
+      const newIds = Array.from(new Set(participantIds.map(Number))).filter(
+        (id) => Number.isInteger(id) && id > 0 && !existingIds.includes(id)
+      );
+
+      for (const id of newIds) {
+        if (state.users.some((u) => u.id === id)) {
+          state.participants.push({
+            chat_id: chatId,
+            user_id: id,
+            role: 'member',
+            last_read_at: null,
+          });
+        }
+      }
+
+      save(state);
+      const details = await this.getChatDetails(chatId, userId);
+      return details!;
+    },
+
+    async removeGroupParticipant(chatId, userId, targetUserId) {
+      const state = load();
+      if (!state.participants.some((p) => p.chat_id === chatId && p.user_id === userId)) {
+        throw new AppError(403, 'Вы не участник этой группы');
+      }
+
+      const chat = state.chats.find((c) => c.id === chatId);
+      const pList = state.participants.filter((p) => p.chat_id === chatId);
+      const myPart = pList.find((p) => p.user_id === userId);
+      const isSelf = userId === targetUserId;
+      const isAdmin = chat?.owner_id === userId || myPart?.role === 'admin';
+
+      if (!isSelf && !isAdmin) {
+        throw new AppError(403, 'Только администратор может удалять участников');
+      }
+
+      state.participants = state.participants.filter(
+        (p) => !(p.chat_id === chatId && p.user_id === targetUserId)
+      );
+
+      const remaining = state.participants.filter((p) => p.chat_id === chatId);
+      if (remaining.length === 0) {
+        state.chats = state.chats.filter((c) => c.id !== chatId);
+        state.messages = state.messages.filter((m) => m.chat_id !== chatId);
+      }
+
+      save(state);
+    },
+
+    async deleteGroup(chatId, userId) {
+      const state = load();
+      const chat = state.chats.find((c) => c.id === chatId);
+      if (!chat) throw new AppError(404, 'Группа не найдена');
+
+      const myPart = state.participants.find((p) => p.chat_id === chatId && p.user_id === userId);
+      const isAdmin = chat.owner_id === userId || myPart?.role === 'admin';
+      if (!isAdmin) {
+        throw new AppError(403, 'Только создатель или администратор может удалить группу');
+      }
+
+      state.chats = state.chats.filter((c) => c.id !== chatId);
+      state.participants = state.participants.filter((p) => p.chat_id !== chatId);
+      state.messages = state.messages.filter((m) => m.chat_id !== chatId);
+
+      save(state);
     },
 
     async isParticipant(chatId, userId) {

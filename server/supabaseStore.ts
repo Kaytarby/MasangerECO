@@ -3,6 +3,8 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import {
   AppError,
   CallRecord,
+  ChatDetails,
+  ChatParticipant,
   ChatSummary,
   CreateMessageData,
   HealthReport,
@@ -245,7 +247,7 @@ export function createSupabaseStore(url: string, serviceKey: string): StorageAda
     async listChatsForUser(userId) {
       const { data: memberships, error } = await supabase
         .from('eco_chat_participants')
-        .select('chat_id, last_read_at, chat:eco_chats(id, type, name, avatar, created_at)')
+        .select('chat_id, last_read_at, chat:eco_chats(id, type, name, avatar, description, owner_id, created_at)')
         .eq('user_id', userId);
       if (error) throw mapDbError(error, 'Ошибка загрузки чатов');
       if (!memberships || memberships.length === 0) return [];
@@ -341,6 +343,7 @@ export function createSupabaseStore(url: string, serviceKey: string): StorageAda
           type: c.type,
           name: displayName,
           avatar: displayAvatar,
+          description: c.description ?? null,
           other_user_id: isDirect ? peer?.id : undefined,
           other_user_status_emoji: isDirect ? peer?.status_emoji ?? null : null,
           other_user_status_text: isDirect ? peer?.status_text ?? null : null,
@@ -363,6 +366,53 @@ export function createSupabaseStore(url: string, serviceKey: string): StorageAda
       });
 
       return summaries;
+    },
+
+    async getChatDetails(chatId, userId) {
+      if (!(await this.isParticipant(chatId, userId))) {
+        throw new AppError(403, 'Вы не участник этого чата');
+      }
+
+      const { data: chat, error: chatErr } = await supabase
+        .from('eco_chats')
+        .select('id, type, name, avatar, description, owner_id, created_at')
+        .eq('id', chatId)
+        .single();
+      if (chatErr || !chat) throw mapDbError(chatErr, 'Чат не найден');
+
+      const { data: parts, error: partsErr } = await supabase
+        .from('eco_chat_participants')
+        .select('role, user:eco_users(id, name, phone, avatar, status_emoji, status_text)')
+        .eq('chat_id', chatId);
+      if (partsErr) throw mapDbError(partsErr, 'Ошибка загрузки участников');
+
+      const participants: ChatParticipant[] = (parts || [])
+        .map((p: any) => {
+          const u = unwrapSingle<any>(p.user);
+          if (!u) return null;
+          const isOwner = Number(chat.owner_id) === Number(u.id);
+          return {
+            id: Number(u.id),
+            name: u.name,
+            phone: u.phone,
+            avatar: u.avatar ?? null,
+            status_emoji: u.status_emoji ?? null,
+            status_text: u.status_text ?? null,
+            role: isOwner || p.role === 'admin' ? ('admin' as const) : ('member' as const),
+          };
+        })
+        .filter((p): p is ChatParticipant => p !== null);
+
+      return {
+        id: Number(chat.id),
+        type: chat.type as 'direct' | 'group',
+        name: chat.name ?? null,
+        avatar: chat.avatar ?? null,
+        description: chat.description ?? null,
+        owner_id: chat.owner_id ? Number(chat.owner_id) : null,
+        created_at: chat.created_at,
+        participants,
+      };
     },
 
     async createDirectChat(userId, otherId) {
@@ -410,8 +460,8 @@ export function createSupabaseStore(url: string, serviceKey: string): StorageAda
 
       const chatId = Number(created.id);
       const { error: partErr } = await supabase.from('eco_chat_participants').insert([
-        { chat_id: chatId, user_id: userId, last_read_at: timestamp },
-        { chat_id: chatId, user_id: otherId, last_read_at: null },
+        { chat_id: chatId, user_id: userId, role: 'admin', last_read_at: timestamp },
+        { chat_id: chatId, user_id: otherId, role: 'member', last_read_at: null },
       ]);
       if (partErr) throw mapDbError(partErr, 'Не удалось создать чат');
 
@@ -422,7 +472,7 @@ export function createSupabaseStore(url: string, serviceKey: string): StorageAda
       const timestamp = now();
       const { data: created, error: createErr } = await supabase
         .from('eco_chats')
-        .insert({ type: 'group', name, created_at: timestamp })
+        .insert({ type: 'group', name, owner_id: userId, created_at: timestamp })
         .select('id')
         .single();
       if (createErr || !created) throw mapDbError(createErr, 'Не удалось создать чат');
@@ -447,13 +497,96 @@ export function createSupabaseStore(url: string, serviceKey: string): StorageAda
       }
 
       const rows = [
-        { chat_id: chatId, user_id: userId, last_read_at: timestamp },
-        ...validOtherIds.map((id) => ({ chat_id: chatId, user_id: id, last_read_at: null })),
+        { chat_id: chatId, user_id: userId, role: 'admin', last_read_at: timestamp },
+        ...validOtherIds.map((id) => ({ chat_id: chatId, user_id: id, role: 'member', last_read_at: null })),
       ];
       const { error: partErr } = await supabase.from('eco_chat_participants').insert(rows);
       if (partErr) throw mapDbError(partErr, 'Не удалось создать чат');
 
       return { chatId };
+    },
+
+    async updateGroup(chatId, userId, { name, description, avatarUrl }) {
+      if (!(await this.isParticipant(chatId, userId))) {
+        throw new AppError(403, 'Вы не участник этой группы');
+      }
+
+      const patch: Record<string, any> = {};
+      if (name !== undefined) patch.name = name.trim();
+      if (description !== undefined) patch.description = description.trim();
+      if (avatarUrl !== undefined) patch.avatar = avatarUrl;
+
+      const { error } = await supabase.from('eco_chats').update(patch).eq('id', chatId);
+      if (error) throw mapDbError(error, 'Не удалось обновить группу');
+
+      const updated = await this.getChatDetails(chatId, userId);
+      if (!updated) throw new AppError(404, 'Группа не найдена');
+      return updated;
+    },
+
+    async addGroupParticipants(chatId, userId, participantIds) {
+      if (!(await this.isParticipant(chatId, userId))) {
+        throw new AppError(403, 'Вы не участник этой группы');
+      }
+
+      const existingIds = await this.getChatParticipantIds(chatId);
+      const newIds = Array.from(new Set(participantIds.map(Number))).filter(
+        (id) => Number.isInteger(id) && id > 0 && !existingIds.includes(id)
+      );
+
+      if (newIds.length > 0) {
+        const rows = newIds.map((id) => ({
+          chat_id: chatId,
+          user_id: id,
+          role: 'member',
+          last_read_at: null,
+        }));
+        const { error } = await supabase.from('eco_chat_participants').insert(rows);
+        if (error) throw mapDbError(error, 'Не удалось добавить участников');
+      }
+
+      const updated = await this.getChatDetails(chatId, userId);
+      if (!updated) throw new AppError(404, 'Группа не найдена');
+      return updated;
+    },
+
+    async removeGroupParticipant(chatId, userId, targetUserId) {
+      if (!(await this.isParticipant(chatId, userId))) {
+        throw new AppError(403, 'Вы не участник этой группы');
+      }
+
+      const details = await this.getChatDetails(chatId, userId);
+      const isSelf = userId === targetUserId;
+      const isAdmin = details?.owner_id === userId || details?.participants.find((p) => p.id === userId)?.role === 'admin';
+
+      if (!isSelf && !isAdmin) {
+        throw new AppError(403, 'Только администратор может удалять участников');
+      }
+
+      const { error } = await supabase
+        .from('eco_chat_participants')
+        .delete()
+        .eq('chat_id', chatId)
+        .eq('user_id', targetUserId);
+      if (error) throw mapDbError(error, 'Не удалось удалить участника');
+
+      const remaining = await this.getChatParticipantIds(chatId);
+      if (remaining.length === 0) {
+        await supabase.from('eco_chats').delete().eq('id', chatId);
+      }
+    },
+
+    async deleteGroup(chatId, userId) {
+      const details = await this.getChatDetails(chatId, userId);
+      if (!details) throw new AppError(404, 'Группа не найдена');
+
+      const isAdmin = details.owner_id === userId || details.participants.find((p) => p.id === userId)?.role === 'admin';
+      if (!isAdmin) {
+        throw new AppError(403, 'Только создатель или администратор может удалить группу');
+      }
+
+      const { error } = await supabase.from('eco_chats').delete().eq('id', chatId);
+      if (error) throw mapDbError(error, 'Не удалось удалить группу');
     },
 
     async isParticipant(chatId, userId) {
@@ -834,7 +967,7 @@ export function createSupabaseStore(url: string, serviceKey: string): StorageAda
         caller_name: caller?.name ?? 'Пользователь',
         caller_avatar: caller?.avatar ?? null,
         receiver_id: data.receiver_id ? Number(data.receiver_id) : null,
-        call_type: data.call_type as 'audio' | 'video',
+        call_type: data.call_type as any,
         status: data.status as any,
         signal_data: data.signal_data ?? null,
         created_at: data.created_at,

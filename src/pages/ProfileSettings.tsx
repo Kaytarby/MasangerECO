@@ -2,8 +2,9 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { compressImage } from '../utils/compressImage';
 import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, UserCircle, Camera, Sparkles, Smile, Check } from 'lucide-react';
+import { ArrowLeft, UserCircle, Camera, Sparkles, Smile, Check, Bell, Smartphone } from 'lucide-react';
 import { STATUS_PRESETS, POPULAR_EMOJIS } from '../components/StatusPickerModal';
+import { NotificationSettingsModal } from '../components/NotificationSettingsModal';
 
 export default function ProfileSettings() {
   const { user, token, updateUser } = useAuth();
@@ -15,6 +16,7 @@ export default function ProfileSettings() {
   const [previewURL, setPreviewURL] = useState(user?.avatar || '');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [showNotificationModal, setShowNotificationModal] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
 
@@ -235,6 +237,27 @@ export default function ProfileSettings() {
             </div>
           </div>
 
+          {/* Notifications & PWA */}
+          <div className="bg-white p-5 shadow-xs mb-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <label className="text-xs text-[#008069] block font-medium flex items-center gap-1.5 mb-1">
+                  <Bell size={14} /> Уведомления и PWA
+                </label>
+                <p className="text-xs text-[#667781]">
+                  Настройте звуки, предпросмотр сообщений и установку приложения.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNotificationModal(true)}
+                className="px-3.5 py-1.5 bg-emerald-50 text-[#008069] hover:bg-emerald-100 rounded-xl text-xs font-semibold transition shrink-0 ml-3 shadow-2xs"
+              >
+                Настроить
+              </button>
+            </div>
+          </div>
+
           {/* Save button */}
           <div className="p-5">
             <button
@@ -247,6 +270,10 @@ export default function ProfileSettings() {
             </button>
           </div>
         </form>
+
+        {showNotificationModal && (
+          <NotificationSettingsModal onClose={() => setShowNotificationModal(false)} />
+        )}
       </div>
     </div>
   );

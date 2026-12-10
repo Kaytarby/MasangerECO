@@ -249,6 +249,14 @@ const histMsg1 = hist.messages?.find((m) => m.id === send.message.id);
 check('message history contains reactions', histMsg1?.reactions?.some((r) => r.emoji === '👍'));
 
 // 15. Group chat + verify group name is returned in chat list
+const phoneC = `79003333${rnd}`;
+const regC = await fetch(`${BASE}/api/auth/register`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ phone: phoneC, password: 'pass1234', name: 'Виктор Технолог' }),
+}).then((r) => r.json());
+check('register C', !!regC.token);
+
 const group = await fetch(`${BASE}/api/chats`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', ...H(regA.token) },
@@ -264,6 +272,54 @@ check(
   'group chat preserves name in GET /api/chats',
   bGroup?.name === 'Клуб агрономов'
 );
+
+// 16. Group details (GET /api/chats/:id)
+const groupDetails = await fetch(`${BASE}/api/chats/${group.chatId}`, {
+  headers: H(regA.token),
+}).then((r) => r.json());
+check(
+  'get group details and participants',
+  groupDetails.chat?.name === 'Клуб агрономов' &&
+    groupDetails.chat.participants?.length >= 2 &&
+    groupDetails.chat.participants.some((p) => p.id === regA.user.id && p.role === 'admin')
+);
+
+// 17. Update group name and description (PUT /api/chats/:id)
+const updatedGroup = await fetch(`${BASE}/api/chats/${group.chatId}`, {
+  method: 'PUT',
+  headers: { 'Content-Type': 'application/json', ...H(regA.token) },
+  body: JSON.stringify({ name: 'Клуб агрономов и селекционеров', description: 'Официальная группа селекции томатов' }),
+}).then((r) => r.json());
+check(
+  'update group name and description',
+  updatedGroup.chat?.name === 'Клуб агрономов и селекционеров' &&
+    updatedGroup.chat?.description === 'Официальная группа селекции томатов'
+);
+
+// 18. Add participant to group (POST /api/chats/:id/participants)
+const addMember = await fetch(`${BASE}/api/chats/${group.chatId}/participants`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', ...H(regA.token) },
+  body: JSON.stringify({ participantIds: [regC.user.id] }),
+}).then((r) => r.json());
+check(
+  'add participant to group',
+  addMember.chat?.participants?.some((p) => p.id === regC.user.id)
+);
+
+// 19. Remove participant from group (DELETE /api/chats/:id/participants/:userId)
+const removeMember = await fetch(`${BASE}/api/chats/${group.chatId}/participants/${regC.user.id}`, {
+  method: 'DELETE',
+  headers: H(regA.token),
+}).then((r) => r.json());
+check('remove participant from group', removeMember.ok === true);
+
+// 20. Delete group completely (DELETE /api/chats/:id)
+const deleteGroup = await fetch(`${BASE}/api/chats/${group.chatId}`, {
+  method: 'DELETE',
+  headers: H(regA.token),
+}).then((r) => r.json());
+check('delete group completely', deleteGroup.ok === true);
 
 if (sockA) sockA.close();
 if (sockB) sockB.close();

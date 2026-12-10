@@ -4,6 +4,8 @@ import crypto from 'crypto';
 import {
   AppError,
   CallRecord,
+  ChatDetails,
+  ChatParticipant,
   ChatSummary,
   CreateMessageData,
   HealthReport,
@@ -67,12 +69,15 @@ export async function createSqliteStore(options?: {
       type TEXT NOT NULL,
       name TEXT,
       avatar TEXT,
+      description TEXT,
+      owner_id INTEGER,
       created_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS chat_participants (
       chat_id INTEGER,
       user_id INTEGER,
+      role TEXT DEFAULT 'member',
       last_read_at TEXT,
       UNIQUE(chat_id, user_id)
     );
@@ -129,6 +134,22 @@ export async function createSqliteStore(options?: {
     db.exec('ALTER TABLE users ADD COLUMN status_updated_at TEXT');
   }
 
+  const chatColumns = db.prepare('PRAGMA table_info(chats)').all() as any[];
+  if (!chatColumns.some((c) => c.name === 'description')) {
+    db.exec('ALTER TABLE chats ADD COLUMN description TEXT');
+  }
+  if (!chatColumns.some((c) => c.name === 'owner_id')) {
+    db.exec('ALTER TABLE chats ADD COLUMN owner_id INTEGER');
+  }
+
+  const cpColumns = db.prepare('PRAGMA table_info(chat_participants)').all() as any[];
+  if (!cpColumns.some((c) => c.name === 'role')) {
+    db.exec("ALTER TABLE chat_participants ADD COLUMN role TEXT DEFAULT 'member'");
+  }
+  if (!cpColumns.some((c) => c.name === 'last_read_at')) {
+    db.exec('ALTER TABLE chat_participants ADD COLUMN last_read_at TEXT');
+  }
+
   const msgColumns = db.prepare('PRAGMA table_info(messages)').all() as any[];
   if (!msgColumns.some((c) => c.name === 'audio_url')) {
     db.exec('ALTER TABLE messages ADD COLUMN audio_url TEXT');
@@ -144,11 +165,6 @@ export async function createSqliteStore(options?: {
   }
   if (!msgColumns.some((c) => c.name === 'encryption_meta')) {
     db.exec('ALTER TABLE messages ADD COLUMN encryption_meta TEXT');
-  }
-
-  const cpColumns = db.prepare('PRAGMA table_info(chat_participants)').all() as any[];
-  if (!cpColumns.some((c) => c.name === 'last_read_at')) {
-    db.exec('ALTER TABLE chat_participants ADD COLUMN last_read_at TEXT');
   }
 
   const now = () => new Date().toISOString();
@@ -268,6 +284,8 @@ export async function createSqliteStore(options?: {
           c.type,
           c.name,
           c.avatar,
+          c.description,
+          c.owner_id,
           c.created_at,
           cp.last_read_at,
           (SELECT text FROM messages WHERE chat_id = c.id ORDER BY id DESC LIMIT 1) as last_message,
@@ -302,6 +320,7 @@ export async function createSqliteStore(options?: {
           type: r.type,
           name: isDirect ? r.peer_name ?? r.name ?? 'Чат' : r.name ?? 'Группа',
           avatar: isDirect ? r.peer_avatar ?? r.avatar ?? null : r.avatar ?? null,
+          description: r.description ?? null,
           other_user_id: isDirect ? (r.peer_id ? Number(r.peer_id) : undefined) : undefined,
           other_user_status_emoji: isDirect ? r.peer_status_emoji ?? null : null,
           other_user_status_text: isDirect ? r.peer_status_text ?? null : null,
@@ -318,6 +337,48 @@ export async function createSqliteStore(options?: {
           unread: Number(r.unread || 0),
         } satisfies ChatSummary;
       });
+    },
+
+    async getChatDetails(chatId, userId) {
+      if (!(await this.isParticipant(chatId, userId))) {
+        throw new AppError(403, 'Вы не участник этого чата');
+      }
+
+      const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId) as any;
+      if (!chat) return null;
+
+      const pRows = db
+        .prepare(
+          `SELECT cp.role, u.id, u.name, u.phone, u.avatar, u.status_emoji, u.status_text
+           FROM chat_participants cp
+           JOIN users u ON cp.user_id = u.id
+           WHERE cp.chat_id = ?`
+        )
+        .all(chatId) as any[];
+
+      const participants: ChatParticipant[] = pRows.map((r) => {
+        const isOwner = Number(chat.owner_id) === Number(r.id);
+        return {
+          id: Number(r.id),
+          name: r.name,
+          phone: r.phone,
+          avatar: r.avatar ?? null,
+          status_emoji: r.status_emoji ?? null,
+          status_text: r.status_text ?? null,
+          role: isOwner || r.role === 'admin' ? ('admin' as const) : ('member' as const),
+        };
+      });
+
+      return {
+        id: Number(chat.id),
+        type: chat.type,
+        name: chat.name ?? null,
+        avatar: chat.avatar ?? null,
+        description: chat.description ?? null,
+        owner_id: chat.owner_id ? Number(chat.owner_id) : null,
+        created_at: chat.created_at,
+        participants,
+      };
     },
 
     async createDirectChat(userId, otherId) {
@@ -345,10 +406,10 @@ export async function createSqliteStore(options?: {
       const chatId = Number(chatInfo.lastInsertRowid);
 
       db.prepare(
-        'INSERT INTO chat_participants (chat_id, user_id, last_read_at) VALUES (?, ?, ?)'
+        "INSERT INTO chat_participants (chat_id, user_id, role, last_read_at) VALUES (?, ?, 'admin', ?)"
       ).run(chatId, userId, timestamp);
       db.prepare(
-        'INSERT INTO chat_participants (chat_id, user_id, last_read_at) VALUES (?, ?, NULL)'
+        "INSERT INTO chat_participants (chat_id, user_id, role, last_read_at) VALUES (?, ?, 'member', NULL)"
       ).run(chatId, otherId);
 
       return { chatId };
@@ -357,8 +418,8 @@ export async function createSqliteStore(options?: {
     async createGroupChat(userId, name, participantIds) {
       const timestamp = now();
       const chatInfo = db
-        .prepare('INSERT INTO chats (type, name, created_at) VALUES (?, ?, ?)')
-        .run('group', name, timestamp);
+        .prepare('INSERT INTO chats (type, name, owner_id, created_at) VALUES (?, ?, ?, ?)')
+        .run('group', name, userId, timestamp);
       const chatId = Number(chatInfo.lastInsertRowid);
 
       const otherIds = Array.from(
@@ -370,18 +431,112 @@ export async function createSqliteStore(options?: {
       );
 
       const insertStmt = db.prepare(
-        'INSERT INTO chat_participants (chat_id, user_id, last_read_at) VALUES (?, ?, ?)'
+        'INSERT INTO chat_participants (chat_id, user_id, role, last_read_at) VALUES (?, ?, ?, ?)'
       );
-      insertStmt.run(chatId, userId, timestamp);
+      insertStmt.run(chatId, userId, 'admin', timestamp);
 
       for (const otherId of otherIds) {
         const u = db.prepare('SELECT id FROM users WHERE id = ?').get(otherId);
         if (u) {
-          insertStmt.run(chatId, otherId, null);
+          insertStmt.run(chatId, otherId, 'member', null);
         }
       }
 
       return { chatId };
+    },
+
+    async updateGroup(chatId, userId, { name, description, avatarUrl }) {
+      if (!(await this.isParticipant(chatId, userId))) {
+        throw new AppError(403, 'Вы не участник этой группы');
+      }
+
+      const updates: string[] = [];
+      const params: any[] = [];
+      if (name !== undefined) {
+        updates.push('name = ?');
+        params.push(name.trim());
+      }
+      if (description !== undefined) {
+        updates.push('description = ?');
+        params.push(description.trim());
+      }
+      if (avatarUrl !== undefined) {
+        updates.push('avatar = ?');
+        params.push(avatarUrl);
+      }
+
+      if (updates.length > 0) {
+        params.push(chatId);
+        db.prepare(`UPDATE chats SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+      }
+
+      const details = await this.getChatDetails(chatId, userId);
+      if (!details) throw new AppError(404, 'Группа не найдена');
+      return details;
+    },
+
+    async addGroupParticipants(chatId, userId, participantIds) {
+      if (!(await this.isParticipant(chatId, userId))) {
+        throw new AppError(403, 'Вы не участник этой группы');
+      }
+
+      const existingIds = await this.getChatParticipantIds(chatId);
+      const newIds = Array.from(new Set(participantIds.map(Number))).filter(
+        (id) => Number.isInteger(id) && id > 0 && !existingIds.includes(id)
+      );
+
+      const insertStmt = db.prepare(
+        "INSERT INTO chat_participants (chat_id, user_id, role, last_read_at) VALUES (?, ?, 'member', NULL)"
+      );
+      for (const id of newIds) {
+        const u = db.prepare('SELECT id FROM users WHERE id = ?').get(id);
+        if (u) {
+          insertStmt.run(chatId, id);
+        }
+      }
+
+      const details = await this.getChatDetails(chatId, userId);
+      if (!details) throw new AppError(404, 'Группа не найдена');
+      return details;
+    },
+
+    async removeGroupParticipant(chatId, userId, targetUserId) {
+      if (!(await this.isParticipant(chatId, userId))) {
+        throw new AppError(403, 'Вы не участник этой группы');
+      }
+
+      const details = await this.getChatDetails(chatId, userId);
+      const isSelf = userId === targetUserId;
+      const isAdmin = details?.owner_id === userId || details?.participants.find((p) => p.id === userId)?.role === 'admin';
+
+      if (!isSelf && !isAdmin) {
+        throw new AppError(403, 'Только администратор может удалять участников');
+      }
+
+      db.prepare('DELETE FROM chat_participants WHERE chat_id = ? AND user_id = ?').run(
+        chatId,
+        targetUserId
+      );
+
+      const remaining = await this.getChatParticipantIds(chatId);
+      if (remaining.length === 0) {
+        db.prepare('DELETE FROM chats WHERE id = ?').run(chatId);
+        db.prepare('DELETE FROM messages WHERE chat_id = ?').run(chatId);
+      }
+    },
+
+    async deleteGroup(chatId, userId) {
+      const details = await this.getChatDetails(chatId, userId);
+      if (!details) throw new AppError(404, 'Группа не найдена');
+
+      const isAdmin = details.owner_id === userId || details.participants.find((p) => p.id === userId)?.role === 'admin';
+      if (!isAdmin) {
+        throw new AppError(403, 'Только создатель или администратор может удалить группу');
+      }
+
+      db.prepare('DELETE FROM chats WHERE id = ?').run(chatId);
+      db.prepare('DELETE FROM chat_participants WHERE chat_id = ?').run(chatId);
+      db.prepare('DELETE FROM messages WHERE chat_id = ?').run(chatId);
     },
 
     async isParticipant(chatId, userId) {
