@@ -764,8 +764,8 @@ export default function Home() {
         />
       )}
 
-      {/* Group Info & Management Modal */}
-      {showGroupSettingsModal && selectedChat && selectedChat.type === 'group' && (
+      {/* Group & Chat Info / Management Modal */}
+      {showGroupSettingsModal && selectedChat && (
         <GroupSettingsModal
           chatId={selectedChat.id}
           currentUserId={user?.id || 0}
@@ -1253,18 +1253,20 @@ export default function Home() {
               </div>
             </div>
 
-            {/* Actions: Group Info, Audio Call, Video Call, E2EE Modal */}
+            {/* Actions: Info, Audio Call, Video Call, E2EE Modal */}
             <div className="flex items-center gap-1 text-[#54656f] shrink-0">
-              {selectedChat.type === 'group' && (
-                <button
-                  type="button"
-                  onClick={() => setShowGroupSettingsModal(true)}
-                  title="Управление группой и участники"
-                  className="p-2 hover:bg-[#d9dbdf] rounded-full transition text-[#008069]"
-                >
-                  <Info size={20} />
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setShowGroupSettingsModal(true)}
+                title={
+                  selectedChat.type === 'group'
+                    ? 'Управление группой и участники'
+                    : 'Информация о собеседнике'
+                }
+                className="p-2 hover:bg-[#d9dbdf] rounded-full transition text-[#008069]"
+              >
+                <Info size={20} />
+              </button>
               <button
                 type="button"
                 onClick={() => handleStartCall('audio')}
